@@ -1,0 +1,5 @@
+config openclash 'config'
+	option enable '0'
+	option proxy_mode 'rule'
+	option cn_port '9090'
+	option dashboard_password 'labsecret'

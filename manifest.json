@@ -1,0 +1,17 @@
+{
+  "id": "app.gllink.openclash",
+  "kind": "router",
+  "name": "OpenClash",
+  "version": "1.1.0",
+  "summary": "OpenClash on or off, its mode and nodes, traffic, subscriptions and DNS.",
+  "symbol": "paperplane.fill",
+  "host_api": 1,
+  "exec": "openclash",
+  "memory_mb": 16,
+  "permissions": {
+    "loopback": [9090],
+    "uci": ["openclash"],
+    "services": ["openclash"],
+    "run": ["/usr/share/openclash/openclash.sh"]
+  }
+}

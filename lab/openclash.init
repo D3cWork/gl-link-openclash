@@ -1,0 +1,15 @@
+#!/bin/sh
+# Stand-in for OpenClash's init script in the screen lab: starts and stops the fake core.
+case "$1" in
+start)
+    [ -f /var/run/fake-mihomo.pid ] && kill -0 "$(cat /var/run/fake-mihomo.pid)" 2>/dev/null && exit 0
+    secret=$(uci -q get openclash.config.dashboard_password)
+    python3 /root/lab/openclash/fake-mihomo.py "$secret" </dev/null >/tmp/fake-mihomo.log 2>&1 &
+    echo $! > /var/run/fake-mihomo.pid
+    sleep 1 ;;
+stop)
+    [ -f /var/run/fake-mihomo.pid ] && kill "$(cat /var/run/fake-mihomo.pid)" 2>/dev/null
+    rm -f /var/run/fake-mihomo.pid ;;
+restart) "$0" stop; "$0" start ;;
+running) [ -f /var/run/fake-mihomo.pid ] && kill -0 "$(cat /var/run/fake-mihomo.pid)" 2>/dev/null ;;
+esac

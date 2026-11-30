@@ -1,0 +1,21 @@
+# On a tag vX.Y.Z: both router CPUs built, packed (scripts/bundle.sh), attached to the release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
+      - run: pip install cargo-zigbuild    # brings zig with it
+      - run: test "v$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' manifest.json)" = "$GITHUB_REF_NAME"
+      - run: scripts/bundle.sh
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "Install from GL-Link: a router's Extensions."
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
