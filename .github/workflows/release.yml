@@ -1,21 +1,35 @@
-# On a tag vX.Y.Z: both router CPUs built, packed (scripts/bundle.sh), attached to the release.
+# On a tag vX.Y.Z (or by hand for an existing tag): both router CPUs built from the tag,
+# packed (scripts/bundle.sh), attached to its release.
 name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The tag to build and release (vX.Y.Z)"
+        required: true
 permissions:
   contents: write
 jobs:
   release:
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - run: rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
       - run: pip install cargo-zigbuild    # brings zig with it
-      - run: test "v$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' manifest.json)" = "$GITHUB_REF_NAME"
+      - name: The tag is the manifest's version
+        run: |
+          v=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' manifest.json)
+          test "v$v" = "$TAG"
       - run: scripts/bundle.sh
-      - env:
+      - name: Attach to the release
+        env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "Install from GL-Link: a router's Extensions."
-          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "Install from GL-Link: a router's Extensions."
+          gh release upload "$TAG" dist/* --clobber
