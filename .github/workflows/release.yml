@@ -20,6 +20,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+      - name: The bundling script from this workflow's commit (a tag's own may be older)
+        if: ${{ inputs.tag }}
+        run: |
+          git fetch -q --depth 1 origin ${{ github.sha }}
+          git checkout ${{ github.sha }} -- scripts/bundle.sh
       - run: rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
       - run: pip install cargo-zigbuild    # brings zig with it
       - name: The tag is the manifest's version
