@@ -11,10 +11,11 @@
 //! updating subscriptions) runs on its own thread so the controls keep answering.
 
 mod http;
+mod power;
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -37,7 +38,14 @@ struct Oc {
     installed: bool,
     port: u16,
     secret: String,
+    /// Its core's API answers.
     running: bool,
+    /// Set to run (uci `enable`), and whether procd runs it: with `running`, what the switch
+    /// shows (`power::shown`).
+    enabled: bool,
+    service_up: Option<bool>,
+    /// When procd was last asked: every minute while OpenClash is wholly off.
+    asked_procd: Option<Instant>,
     version: Option<String>,
     mode: Option<String>,
     /// Selector groups: (name, nodes, the node it uses).
@@ -46,8 +54,8 @@ struct Oc {
     totals: Option<(u64, u64, Instant)>,
     rates: Option<(f64, f64)>,
     delay: Option<u64>,
-    /// Starting or stopping: what it's doing, until when, and which way.
-    transition: Option<(String, Instant, bool)>,
+    /// A turn on or off under way (`power::turn`, on its own thread).
+    job: Arc<Mutex<Option<power::Job>>>,
     /// A slow job (a subscription update) under way.
     busy: Option<String>,
     /// The subscription GL-Link manages ("GL-Link"), else the first one: its uci section,
@@ -65,10 +73,11 @@ fn main() {
     let (rpc, commands) = Rpc::start(NAME, VERSION);
     let (done_tx, done_rx) = mpsc::channel::<Done>();
     let mut oc = Oc::default();
+    let turns = power_worker(&rpc, oc.job.clone(), done_tx.clone());
     let mut last_poll = Instant::now() - Duration::from_secs(3600);
     let mut last_delay = Instant::now() - Duration::from_secs(3600);
     loop {
-        let every = if oc.transition.is_some() {
+        let every = if oc.job.lock().expect("job").is_some() {
             Duration::from_secs(2)
         } else if !oc.installed {
             Duration::from_secs(600)
@@ -86,17 +95,68 @@ fn main() {
         }
         match wait(&commands, &done_rx, Duration::from_millis(500)) {
             Some(Event::Command(cmd)) => {
-                handle(&rpc, &mut oc, cmd, &done_tx);
+                handle(&rpc, &mut oc, cmd, &done_tx, &turns);
                 publish(&rpc, &mut oc);
             }
             Some(Event::Done(Done::Note(text))) => {
                 oc.busy = None;
-                rpc.notify("status", json!({"text": text}));
+                if !text.is_empty() {
+                    rpc.notify("status", json!({"text": text}));
+                }
                 last_poll = Instant::now() - Duration::from_secs(3600);
             }
             None => {}
         }
     }
+}
+
+/// One thread turns OpenClash on and off, one turn at a time; the last asked for wins.
+fn power_worker(
+    rpc: &Arc<Rpc>,
+    job: Arc<Mutex<Option<power::Job>>>,
+    done: Sender<Done>,
+) -> Sender<bool> {
+    let (tx, rx) = mpsc::channel::<bool>();
+    let rpc = rpc.clone();
+    let pending = Arc::new(Mutex::new(Vec::<bool>::new()));
+    std::thread::spawn(move || {
+        while let Ok(first) = rx.recv() {
+            let mut on = first;
+            loop {
+                // The last asked for wins.
+                while let Ok(next) = rx.try_recv() {
+                    on = next;
+                }
+                let j = job.clone();
+                let phase = move |p: &str| {
+                    *j.lock().expect("job") = Some(power::Job {
+                        on,
+                        phase: p.to_owned(),
+                    });
+                };
+                let p = pending.clone();
+                let r = &rx;
+                let newer = move || {
+                    let mut p = p.lock().expect("pending");
+                    while let Ok(next) = r.try_recv() {
+                        p.push(next);
+                    }
+                    !p.is_empty()
+                };
+                let note = power::turn(&rpc, on, &phase, &newer);
+                let next = pending.lock().expect("pending").drain(..).next_back();
+                match next {
+                    Some(n) => on = n,
+                    None => {
+                        *job.lock().expect("job") = None;
+                        let _ = done.send(Done::Note(note));
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    tx
 }
 
 enum Event {
@@ -135,6 +195,7 @@ fn poll(rpc: &Rpc, oc: &mut Oc) {
             .to_owned()
     };
     oc.port = get("config.cn_port").parse().unwrap_or(9090);
+    oc.enabled = get("config.enable") == "1";
     oc.subscription = subscription(&uci);
     oc.secret = get("config.dashboard_password");
     if oc.mode.is_none() {
@@ -155,14 +216,22 @@ fn poll(rpc: &Rpc, oc: &mut Oc) {
             oc.totals = None;
         }
     }
-    if let Some((_, until, on)) = &oc.transition {
-        if oc.running == *on || Instant::now() > *until {
-            oc.transition = None;
-        }
-    }
     if !oc.running {
+        // procd, for what the core can't say: still starting, or still stopping. While
+        // it's wholly off, once a minute (it could be started from LuCI).
+        let busy =
+            oc.enabled || oc.service_up == Some(true) || oc.job.lock().expect("job").is_some();
+        if busy
+            || oc
+                .asked_procd
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        {
+            oc.service_up = power::service_up(rpc);
+            oc.asked_procd = Some(Instant::now());
+        }
         return;
     }
+    oc.service_up = Some(true);
     if let Ok(c) = api.get("/configs") {
         oc.mode = c["mode"].as_str().map(str::to_lowercase);
     }
@@ -403,7 +472,15 @@ fn publish(rpc: &Rpc, oc: &mut Oc) {
         return;
     }
     let mut state = BTreeMap::new();
-    let shown_on = oc.transition.as_ref().map_or(oc.running, |(_, _, on)| *on);
+    let job = oc.job.lock().expect("job").clone();
+    let (shown_on, power_text) = power::shown(
+        job.as_ref(),
+        power::Look {
+            enabled: oc.enabled,
+            core_up: oc.running,
+            service_up: oc.service_up,
+        },
+    );
     state.insert("running".to_owned(), json!(shown_on));
     state.insert(
         "subscription".to_owned(),
@@ -446,12 +523,11 @@ fn publish(rpc: &Rpc, oc: &mut Oc) {
     )
     .collect();
     rpc.notify("available", json!(live));
-    let text = if let Some((what, since, _)) = &oc.transition {
-        let _ = since;
-        what.clone()
+    let text = if job.is_some() {
+        power_text
     } else if let Some(b) = &oc.busy {
         b.clone()
-    } else if oc.running {
+    } else if oc.running && oc.enabled {
         let node = oc
             .groups
             .first()
@@ -467,44 +543,26 @@ fn publish(rpc: &Rpc, oc: &mut Oc) {
             }
         )
     } else {
-        "Stopped".to_owned()
+        power_text
     };
     rpc.notify("status", json!({"text": text}));
 }
 
 /// A control set or pressed from an app or the screen. Answered at once (gllinkd waits 10 s
 /// at most); what takes longer reports through the status line.
-fn handle(rpc: &Arc<Rpc>, oc: &mut Oc, cmd: Command, done: &Sender<Done>) {
+fn handle(rpc: &Arc<Rpc>, oc: &mut Oc, cmd: Command, done: &Sender<Done>, turns: &Sender<bool>) {
     let api = http::Api::new(oc.port, &oc.secret);
     let result: Result<(), String> = match (cmd.method.as_str(), cmd.entity.as_str()) {
         ("entity.set", "running") => {
             let on = cmd.value.as_bool().unwrap_or(false);
-            let r = rpc.clone();
-            let d = done.clone();
-            oc.transition = Some((
-                if on { "Starting…" } else { "Stopping…" }.to_owned(),
-                Instant::now() + Duration::from_secs(if on { 120 } else { 60 }),
+            // Shown at once; the worker says how it goes (`power::turn`).
+            *oc.job.lock().expect("job") = Some(power::Job {
                 on,
-            ));
-            std::thread::spawn(move || {
-                let set = r.request("router.uci.set",
-                    json!({"config":"openclash","section":"config","option":"enable","value": if on {"1"} else {"0"}}),
-                    Duration::from_secs(15));
-                let started = set.and_then(|_| {
-                    r.request(
-                        "router.service",
-                        json!({"name":"openclash","action": if on {"start"} else {"stop"}}),
-                        Duration::from_secs(130),
-                    )
-                });
-                if let Err(e) = started {
-                    let _ = d.send(Done::Note(format!(
-                        "OpenClash didn't {}: {e}",
-                        if on { "start" } else { "stop" }
-                    )));
-                }
+                phase: if on { "Starting…" } else { "Stopping…" }.to_owned(),
             });
-            Ok(())
+            turns
+                .send(on)
+                .map_err(|_| "OpenClash can't be turned on or off now.".to_owned())
         }
         ("entity.set", "mode") => {
             let title = cmd.value.as_str().unwrap_or_default();
@@ -538,7 +596,7 @@ fn handle(rpc: &Arc<Rpc>, oc: &mut Oc, cmd: Command, done: &Sender<Done>) {
         }
         ("entity.set", "subscription") => {
             let url = cmd.value.as_str().unwrap_or_default().trim().to_owned();
-            if !url.is_empty() && !(url.starts_with("https://") || url.starts_with("http://")) {
+            if !(url.is_empty() || url.starts_with("https://") || url.starts_with("http://")) {
                 Err("A subscription URL starts with https://.".into())
             } else if oc.busy.is_some() {
                 Err("Busy with the subscription already.".into())
