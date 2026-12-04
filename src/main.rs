@@ -12,6 +12,7 @@
 
 mod http;
 mod power;
+mod settings;
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -46,6 +47,10 @@ struct Oc {
     service_up: Option<bool>,
     /// When procd was last asked: every minute while OpenClash is wholly off.
     asked_procd: Option<Instant>,
+    /// Starts at boot (its init script enabled); None until procd's been asked.
+    boot: Option<bool>,
+    /// The settings' values as the apps show them (`settings::values`).
+    settings: Vec<(&'static str, Value)>,
     version: Option<String>,
     mode: Option<String>,
     /// Selector groups: (name, nodes, the node it uses).
@@ -110,23 +115,44 @@ fn main() {
     }
 }
 
-/// One thread turns OpenClash on and off, one turn at a time; the last asked for wins.
+/// What the power worker is asked to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Want {
+    Power(bool),
+    /// Restart to apply a setting (only if it's on).
+    Restart,
+}
+
+/// What's asked, as one: the last on or off wins, and covers a restart (a start reads the new
+/// settings); restarts asked for together are one.
+fn reduce(wants: &[Want]) -> Option<Want> {
+    wants
+        .iter()
+        .rev()
+        .find(|w| matches!(w, Want::Power(_)))
+        .or_else(|| wants.last())
+        .copied()
+}
+
+/// One thread turns OpenClash on and off and restarts it, one at a time.
 fn power_worker(
     rpc: &Arc<Rpc>,
     job: Arc<Mutex<Option<power::Job>>>,
     done: Sender<Done>,
-) -> Sender<bool> {
-    let (tx, rx) = mpsc::channel::<bool>();
+) -> Sender<Want> {
+    let (tx, rx) = mpsc::channel::<Want>();
     let rpc = rpc.clone();
-    let pending = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let pending = Arc::new(Mutex::new(Vec::<Want>::new()));
     std::thread::spawn(move || {
         while let Ok(first) = rx.recv() {
-            let mut on = first;
+            let mut want = first;
             loop {
-                // The last asked for wins.
+                let mut all = vec![want];
                 while let Ok(next) = rx.try_recv() {
-                    on = next;
+                    all.push(next);
                 }
+                want = reduce(&all).unwrap_or(want);
+                let on = !matches!(want, Want::Power(false));
                 let j = job.clone();
                 let phase = move |p: &str| {
                     *j.lock().expect("job") = Some(power::Job {
@@ -143,10 +169,13 @@ fn power_worker(
                     }
                     !p.is_empty()
                 };
-                let note = power::turn(&rpc, on, &phase, &newer);
-                let next = pending.lock().expect("pending").drain(..).next_back();
-                match next {
-                    Some(n) => on = n,
+                let note = match want {
+                    Want::Power(on) => power::turn(&rpc, on, &phase, &newer),
+                    Want::Restart => power::restart(&rpc, &phase, &newer),
+                };
+                let next: Vec<Want> = pending.lock().expect("pending").drain(..).collect();
+                match reduce(&next) {
+                    Some(n) => want = n,
                     None => {
                         *job.lock().expect("job") = None;
                         let _ = done.send(Done::Note(note));
@@ -197,6 +226,7 @@ fn poll(rpc: &Rpc, oc: &mut Oc) {
     oc.port = get("config.cn_port").parse().unwrap_or(9090);
     oc.enabled = get("config.enable") == "1";
     oc.subscription = subscription(&uci);
+    oc.settings = settings::values(&uci);
     oc.secret = get("config.dashboard_password");
     if oc.mode.is_none() {
         let m = get("config.proxy_mode");
@@ -204,7 +234,8 @@ fn poll(rpc: &Rpc, oc: &mut Oc) {
             oc.mode = Some(m);
         }
     }
-    let api = http::Api::new(oc.port, &oc.secret);
+    let secret = oc.secret.clone();
+    let api = http::Api::new(oc.port, &secret);
     match api.get("/version") {
         Ok(v) => {
             oc.running = true;
@@ -221,15 +252,13 @@ fn poll(rpc: &Rpc, oc: &mut Oc) {
         // it's wholly off, once a minute (it could be started from LuCI).
         let busy =
             oc.enabled || oc.service_up == Some(true) || oc.job.lock().expect("job").is_some();
-        if busy
-            || oc
-                .asked_procd
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
-        {
-            oc.service_up = power::service_up(rpc);
-            oc.asked_procd = Some(Instant::now());
+        if busy || procd_due(oc) {
+            ask_procd(rpc, oc);
         }
         return;
+    }
+    if procd_due(oc) {
+        ask_procd(rpc, oc);
     }
     oc.service_up = Some(true);
     if let Ok(c) = api.get("/configs") {
@@ -271,6 +300,19 @@ fn poll(rpc: &Rpc, oc: &mut Oc) {
         oc.totals = Some((up, down, now));
         oc.connections = c["connections"].as_array().map(Vec::len);
     }
+}
+
+fn procd_due(oc: &Oc) -> bool {
+    oc.asked_procd
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+}
+
+/// procd's word: whether the service runs, and whether it starts at boot.
+fn ask_procd(rpc: &Rpc, oc: &mut Oc) {
+    let s = power::status(rpc);
+    oc.service_up = s.as_ref().and_then(|v| v["running"].as_bool());
+    oc.boot = s.as_ref().and_then(|v| v["boot"].as_bool());
+    oc.asked_procd = Some(Instant::now());
 }
 
 /// OpenClash's subscriptions are `config_subscribe` sections (`@config_subscribe[n]` in `uci
@@ -382,6 +424,37 @@ fn set_subscription(
     }
 }
 
+/// Writes a setting to OpenClash's uci, then restarts OpenClash if it's on, to read it.
+fn apply_setting(
+    rpc: &Rpc,
+    oc: &mut Oc,
+    s: &settings::Setting,
+    value: &Value,
+    turns: &Sender<Want>,
+) -> Result<(), String> {
+    for (option, v) in settings::writes(s, value)? {
+        rpc.request(
+            "router.uci.set",
+            json!({"config":"openclash","section":"config","option": option,"value": v}),
+            Duration::from_secs(15),
+        )
+        .map_err(|e| format!("It couldn't be saved: {e}"))?;
+    }
+    if let Some(entry) = oc.settings.iter_mut().find(|(id, _)| *id == s.id) {
+        entry.1 = value.clone();
+    }
+    if oc.enabled || oc.running {
+        *oc.job.lock().expect("job") = Some(power::Job {
+            on: true,
+            phase: "Restarting to apply the change…".to_owned(),
+        });
+        turns
+            .send(Want::Restart)
+            .map_err(|_| "Saved, but OpenClash couldn't be restarted to apply it.".to_owned())?;
+    }
+    Ok(())
+}
+
 /// The main group's node's delay (ms), as the core measures it.
 fn measure_delay(oc: &mut Oc) {
     let Some((_, _, now)) = oc.groups.first() else {
@@ -443,6 +516,7 @@ fn publish(rpc: &Rpc, oc: &mut Oc) {
         want.push(
             json!({"id":"test_delays","kind":"button","name":"Test Delays","symbol":"timer"}),
         );
+        want.extend(settings::entities(&rpc.router()["luci"]));
     }
     let ids: Vec<String> = want
         .iter()
@@ -504,6 +578,10 @@ fn publish(rpc: &Rpc, oc: &mut Oc) {
     state.insert("connections".to_owned(), json!(oc.connections));
     state.insert("delay".to_owned(), json!(oc.delay));
     state.insert("core".to_owned(), json!(oc.version));
+    for (id, v) in &oc.settings {
+        state.insert((*id).to_owned(), v.clone());
+    }
+    state.insert(settings::BOOT.to_owned(), json!(oc.boot));
     rpc.notify("state", json!(state));
     let live: BTreeMap<String, bool> = [
         "mode",
@@ -550,7 +628,7 @@ fn publish(rpc: &Rpc, oc: &mut Oc) {
 
 /// A control set or pressed from an app or the screen. Answered at once (gllinkd waits 10 s
 /// at most); what takes longer reports through the status line.
-fn handle(rpc: &Arc<Rpc>, oc: &mut Oc, cmd: Command, done: &Sender<Done>, turns: &Sender<bool>) {
+fn handle(rpc: &Arc<Rpc>, oc: &mut Oc, cmd: Command, done: &Sender<Done>, turns: &Sender<Want>) {
     let api = http::Api::new(oc.port, &oc.secret);
     let result: Result<(), String> = match (cmd.method.as_str(), cmd.entity.as_str()) {
         ("entity.set", "running") => {
@@ -561,8 +639,34 @@ fn handle(rpc: &Arc<Rpc>, oc: &mut Oc, cmd: Command, done: &Sender<Done>, turns:
                 phase: if on { "Starting…" } else { "Stopping…" }.to_owned(),
             });
             turns
-                .send(on)
+                .send(Want::Power(on))
                 .map_err(|_| "OpenClash can't be turned on or off now.".to_owned())
+        }
+        ("entity.set", settings::BOOT) => {
+            let on = cmd.value.as_bool().unwrap_or(false);
+            // The init script waits for its lock while OpenClash starts: not here.
+            let r = rpc.clone();
+            let d = done.clone();
+            oc.boot = Some(on);
+            oc.asked_procd = None;
+            std::thread::spawn(move || {
+                let out = r.request(
+                    "router.service",
+                    json!({"name":"openclash","action": if on {"enable"} else {"disable"}}),
+                    Duration::from_secs(130),
+                );
+                let note = match out {
+                    Ok(_) if on => "OpenClash starts at boot when it's on.",
+                    Ok(_) => "OpenClash stays off after the router restarts.",
+                    Err(_) => "Start at Boot couldn't be changed.",
+                };
+                let _ = d.send(Done::Note(note.to_owned()));
+            });
+            Ok(())
+        }
+        ("entity.set", id) if settings::find(id).is_some() => {
+            let s = settings::find(id).expect("found");
+            apply_setting(rpc, oc, s, &cmd.value, turns)
         }
         ("entity.set", "mode") => {
             let title = cmd.value.as_str().unwrap_or_default();
@@ -664,6 +768,20 @@ fn handle(rpc: &Arc<Rpc>, oc: &mut Oc, cmd: Command, done: &Sender<Done>, turns:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The last on or off wins and covers a restart; restarts together are one.
+    #[test]
+    fn requests_combine() {
+        use Want::{Power, Restart};
+        assert_eq!(reduce(&[Restart, Restart]), Some(Restart));
+        assert_eq!(reduce(&[Power(true), Restart]), Some(Power(true)));
+        assert_eq!(reduce(&[Restart, Power(false)]), Some(Power(false)));
+        assert_eq!(
+            reduce(&[Power(false), Power(true), Restart]),
+            Some(Power(true))
+        );
+        assert_eq!(reduce(&[]), None);
+    }
 
     #[test]
     fn subscriptions() {

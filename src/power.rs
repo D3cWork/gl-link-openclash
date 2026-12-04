@@ -93,13 +93,17 @@ pub fn look(rpc: &Rpc) -> Result<Look, String> {
 
 /// procd's word on the service; None from a gllinkd that doesn't know `status`.
 pub fn service_up(rpc: &Rpc) -> Option<bool> {
+    status(rpc).and_then(|v| v["running"].as_bool())
+}
+
+/// `router.service` `status`: `{running, instances, boot}`; None from an older gllinkd.
+pub fn status(rpc: &Rpc) -> Option<Value> {
     rpc.request(
         "router.service",
         json!({"name": "openclash", "action": "status"}),
         Duration::from_secs(15),
     )
     .ok()
-    .and_then(|v| v["running"].as_bool())
 }
 
 /// Turns OpenClash on or off and follows it until it is. `phase` says how it's going; `newer`
@@ -183,9 +187,30 @@ fn stop(rpc: &Rpc, phase: &dyn Fn(&str), newer: &dyn Fn() -> bool) -> String {
     }
 }
 
+/// Restarts OpenClash to apply a setting, and follows it until it's back. Only while it's set
+/// to run: restarting a stopped OpenClash would start it.
+pub fn restart(rpc: &Rpc, phase: &dyn Fn(&str), newer: &dyn Fn() -> bool) -> String {
+    if matches!(look(rpc), Ok(l) if !l.enabled) {
+        return "Saved: it applies when OpenClash is next on.".to_owned();
+    }
+    phase("Restarting to apply the change…");
+    let r = service(rpc, "restart");
+    follow_start(rpc, r, phase, newer)
+}
+
 fn start(rpc: &Rpc, phase: &dyn Fn(&str), newer: &dyn Fn() -> bool) -> String {
     phase("Starting…");
     let r = service(rpc, "start");
+    follow_start(rpc, r, phase, newer)
+}
+
+/// After a start or restart: until the core answers, or OpenClash gives up.
+fn follow_start(
+    rpc: &Rpc,
+    r: Result<Value, String>,
+    phase: &dyn Fn(&str),
+    newer: &dyn Fn() -> bool,
+) -> String {
     if let Err(e) = &r {
         if e.starts_with("Not allowed") {
             return format!("OpenClash didn't start: {e}");
