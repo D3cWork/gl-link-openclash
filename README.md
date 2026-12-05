@@ -20,6 +20,18 @@ LuCI.
 | `connections`, `delay`, `core` | reading | Open connections; the main group's node's delay; the core's version | the core's API |
 | `update_subscription`, `flush_dns`, `test_delays` | button | As LuCI's buttons | `openclash.sh`; `/cache/*/flush`; `/group/{name}/delay` |
 
+| `luci` | link | OpenClash's page in LuCI (`/cgi-bin/luci/admin/services/openclash`), for everything not here; the apps open it at the address they reach the router by, on LuCI's port from gllinkd (`router.luci`) | — |
+| `set/boot` | switch, Settings | Start at Boot: off, OpenClash stays off after a restart even if it was on | `router.service` `enable` / `disable`, `status`'s `boot` |
+| `set/en_mode` | choice, Settings | Operation Mode: Fake-IP, Redir-Host, each also TUN or Mix (sets `operation_mode` with it, as LuCI does) | uci `en_mode`, `operation_mode` |
+| `set/redirect_dns` | choice, Settings | DNS Hijack: Dnsmasq, Firewall, Off | uci `enable_redirect_dns` |
+| `set/router_self_proxy`, `set/udp`, `set/quic`, `set/ipv6` | switch, Settings | Proxy the Router Itself, Proxy UDP, Block QUIC, Proxy IPv6 | uci `router_self_proxy`, `enable_udp_proxy`, `disable_udp_quic`, `ipv6_enable` |
+| `set/daily_update` | switch, Settings | Update Subscription Daily, at 4:00 while it's on | uci `auto_update`, `config_auto_update_mode` 0, `config_update_week_time` `*`, `auto_update_time` 4 |
+
+**Settings** (`src/settings.rs`) take only the values OpenClash's LuCI page offers and are
+read back from uci at every poll. OpenClash reads them when it starts, so changing one while
+it's on restarts it, through the same worker as on and off. The router's screen leaves them
+out.
+
 **The card:** running, mode, the main group's node, and throughput.
 **Not installed:** it says so, declares nothing, and looks again every 10 minutes.
 
@@ -69,6 +81,13 @@ workflow builds and attaches the bundle. GL-Link pins a release by version and S
   dnsmasq restored, real answers to lookups; On reports "setting up DNS and the firewall"
   then Running; Off a second after On (the stop waits for OpenClash's setup, then undoes it)
   and On/Off/On/Off back to back both end wholly off.
+
+- **Settings and the link**, in the lab VM against the real OpenClash: every setting reads
+  what uci holds. Operation Mode → Redir-Host while running restarted it ("Restarting to
+  apply the change…", then Running), with `en_mode` and `operation_mode` both written. Start at
+  Boot added and removed `/etc/rc.d/S99openclash`. A change while off was saved and left it off.
+  A value that isn't an option was refused by gllinkd. The link's path, signed in, is
+  OpenClash's page in LuCI.
 
 **Why 1.2.0 (Dec 2026).** On the Mudi 7, OpenClash ran with its DNS and firewall takeover
 while the app said Off, and only SSH could stop it. gllinkd passed an extension only the last
