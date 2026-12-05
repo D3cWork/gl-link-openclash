@@ -12,7 +12,7 @@ LuCI.
 
 | Entity | Kind | What | Through |
 |---|---|---|---|
-| `running` | switch | On or off; "Starting…" / "Stopping…" until the core answers or is gone. Off asks first | uci `openclash.config.enable`, then the init script |
+| `running` | switch | On or off, truthfully: On while OpenClash is set to run (so it starts at boot), its core answers, or procd runs it; Off only when none is. Off asks first, then sets `enable` 0, runs OpenClash's stop to its end and checks the core and its service are gone, stopping again if a start got in first. The last tap wins. See `src/power.rs` | uci `openclash.config.enable`, the init script, procd (`router.service` `status`) |
 | `subscription` | text (secret) | The subscription URL. Setting it adds or updates the subscription named "GL-Link", downloads it and switches OpenClash to it (restarting OpenClash if it's running); clearing it removes it. One added in LuCI is never changed. Only its host is ever shown | uci `config_subscribe` (`router.uci.add`/`set`/`delete`), OpenClash's `openclash.sh`, `config_path` |
 | `mode` | choice | Rule, Global, Direct | the core's `PATCH /configs`, and uci so it lasts a restart |
 | `group/<name>` | choice | Each selector group's node | `GET /proxies`, `PUT /proxies/{group}` |
@@ -63,7 +63,20 @@ workflow builds and attaches the bundle. GL-Link pins a release by version and S
   `glx-openclash` (uid 7100), 0.5 MB resident; gllinkd's API, GL's web UI and the internet
   are refused to it, port 9090 isn't; it reads OpenClash's uci through gllinkd.
 
-**Not yet:** OpenClash running for real (it needs a subscription first) and Mihomo's real
-answers.
+- **The real OpenClash** (0.48.002, Mihomo v1.19.34, fake-ip, DNS redirect, the router's own
+  traffic proxied: the Mudi 7's settings) in the lab VM, through gllinkd's API as the app
+  sends it: Off from running leaves `enable` 0, no core or service, no OpenClash rules,
+  dnsmasq restored, real answers to lookups; On reports "setting up DNS and the firewall"
+  then Running; Off a second after On (the stop waits for OpenClash's setup, then undoes it)
+  and On/Off/On/Off back to back both end wholly off.
+
+**Why 1.2.0 (Dec 2026).** On the Mudi 7, OpenClash ran with its DNS and firewall takeover
+while the app said Off, and only SSH could stop it. gllinkd passed an extension only the last
+4 KB of `uci show openclash` (13.5 KB there), so this extension never had `enable` or the
+core's secret; the core refused it (401), and it took OpenClash for stopped, always. On
+showed "Starting…" for two minutes, then Off, while OpenClash came up and stayed set to start
+at every boot. Fixed in gllinkd (the whole output; service scripts run to their end, never
+killed), and here (the switch from all three of `enable`, the core and procd; Off verified).
+It needs a gllinkd with those fixes.
 
 MIT licence.
