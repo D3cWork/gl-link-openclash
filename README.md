@@ -1,6 +1,6 @@
 # OpenClash for GL-Link
 
-A [GL-Link](https://github.com/DecKirin/gl-link-extensions) router extension: OpenClash's
+A [GL-Link](https://github.com/D3cWork/gl-link-extensions) router extension: OpenClash's
 everyday controls in the GL-Link apps and on the router's own screen. GL-Link carries it; add
 it from a router's **Extensions** in the app.
 
@@ -56,8 +56,8 @@ scripts/bundle.sh     # dist/app.gllink.openclash.tar.gz and its .sha256, both r
 ```
 
 `scripts/bundle.sh` needs `cargo-zigbuild` and `zig`. The protocol is
-[`gllink-router-ext`](https://github.com/DecKirin/gl-link-extensions/tree/main/router);
-the guide is [`docs/router-extensions.md`](https://github.com/DecKirin/gl-link-extensions/blob/main/docs/router-extensions.md).
+[`gllink-router-ext`](https://github.com/D3cWork/gl-link-extensions/tree/main/router);
+the guide is [`docs/router-extensions.md`](https://github.com/D3cWork/gl-link-extensions/blob/main/docs/router-extensions.md).
 
 **Releasing:** set the version in `manifest.json` and `Cargo.toml`, tag `vX.Y.Z`; the release
 workflow builds and attaches the bundle. GL-Link pins a release by version and SHA-256.
