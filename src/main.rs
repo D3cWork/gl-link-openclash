@@ -25,6 +25,12 @@ use gllink_router_ext::{Command, Rpc};
 
 const NAME: &str = "OpenClash";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Text with values, worded in each viewer's language from `locales/` (host API 2): its key
+/// is the English, with Apple's format specifiers. A value may be another `t()`.
+pub fn t<const N: usize>(key: &str, args: [Value; N]) -> Value {
+    json!({"key": key, "args": args.to_vec()})
+}
+
 const MODES: [(&str, &str); 3] = [("rule", "Rule"), ("global", "Global"), ("direct", "Direct")];
 const DELAY_URL: &str = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
 const SUBSCRIPTION: &str = "/usr/share/openclash/openclash.sh";
@@ -601,27 +607,26 @@ fn publish(rpc: &Rpc, oc: &mut Oc) {
     )
     .collect();
     rpc.notify("available", json!(live));
+    // Plain text is looked up in locales/ as it is.
     let text = if job.is_some() {
-        power_text
+        json!(power_text)
     } else if let Some(b) = &oc.busy {
-        b.clone()
+        json!(b)
     } else if oc.running && oc.enabled {
         let node = oc
             .groups
             .first()
             .map(|(_, _, n)| n.as_str())
             .unwrap_or_default();
-        format!(
-            "Running · {}{}",
-            mode_title(oc.mode.as_deref().unwrap_or("rule")),
-            if node.is_empty() {
-                String::new()
-            } else {
-                format!(" · {node}")
-            }
-        )
+        let mode = t(mode_title(oc.mode.as_deref().unwrap_or("rule")), []);
+        // The node is the subscription's own name: as it is.
+        if node.is_empty() {
+            t("Running · %@", [mode])
+        } else {
+            t("Running · %@ · %@", [mode, json!(node)])
+        }
     } else {
-        power_text
+        json!(power_text)
     };
     rpc.notify("status", json!({"text": text}));
 }
