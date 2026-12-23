@@ -5,6 +5,7 @@
 //! reads them when it starts, so a change restarts it while it's on (through the same worker
 //! as on and off, run to its end and followed until it's back). What isn't here is in LuCI.
 
+use crate::t;
 use gllink_router_ext::{json, Value};
 
 /// The section the apps show them under.
@@ -107,11 +108,11 @@ pub fn entities(luci: &Value) -> Vec<Value> {
     v.push(json!({"id": "set/en_mode", "kind": "choice", "name": "Operation Mode",
         "symbol": "arrow.triangle.swap", "section": SECTION,
         "options": OPERATION_MODES.iter().map(|(_, t)| *t).collect::<Vec<_>>(),
-        "detail": format!("How devices' traffic reaches OpenClash. TUN needs kmod-tun. {restart}")}));
+        "detail": t("%@ %@", [t("How devices' traffic reaches OpenClash. TUN needs kmod-tun.", []), t(restart, [])])}));
     v.push(json!({"id": "set/redirect_dns", "kind": "choice", "name": "DNS Hijack",
         "symbol": "network", "section": SECTION,
         "options": DNS_MODES.iter().map(|(_, t)| *t).collect::<Vec<_>>(),
-        "detail": format!("How the router's lookups go through OpenClash. Off breaks Fake-IP. {restart}")}));
+        "detail": t("%@ %@", [t("How the router's lookups go through OpenClash. Off breaks Fake-IP.", []), t(restart, [])])}));
     for (id, name, symbol, detail) in [
         (
             "set/router_self_proxy",
@@ -140,13 +141,13 @@ pub fn entities(luci: &Value) -> Vec<Value> {
     ] {
         v.push(
             json!({"id": id, "kind": "switch", "name": name, "symbol": symbol,
-            "section": SECTION, "detail": format!("{detail} {restart}")}),
+            "section": SECTION, "detail": t("%@ %@", [t(detail, []), t(restart, [])])}),
         );
     }
     v.push(
         json!({"id": "set/daily_update", "kind": "switch", "name": "Update Subscription Daily",
         "symbol": "calendar", "section": SECTION,
-        "detail": format!("At {UPDATE_HOUR}:00, while OpenClash is on. {restart}")}),
+        "detail": t("%@ %@", [t("At %@:00, while OpenClash is on.", [json!(UPDATE_HOUR)]), t(restart, [])])}),
     );
     v
 }

@@ -98,4 +98,10 @@ at every boot. Fixed in gllinkd (the whole output; service scripts run to their 
 killed), and here (the switch from all three of `enable`, the core and procd; Off verified).
 It needs a gllinkd with those fixes.
 
+**1.3.0: languages (Dec 2026).** Its names, details, choices and status line follow the
+app's language: English, Simplified and Traditional Chinese, Japanese, Spanish and French,
+from `locales/<lang>.json` (English text to translation). The status line is sent as
+`{"key", "args"}`, so "Running · Rule · <node>" is worded whole; a node's name stays as the
+subscription has it. Host API 2: it needs gllinkd 0.59.0 or later, which an older one refuses.
+
 MIT licence.
